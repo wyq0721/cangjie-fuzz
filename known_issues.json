@@ -1,0 +1,18 @@
+[
+ {"id": "K01", "suite": "fault", "issue": "未提", "title": "清理临时目录时 rmdir 成功后仍跟随符号链接递归删除", "match": "^outside-modified\\|swap:rmdir"},
+ {"id": "K02", "suite": "fault", "issue": "未提", "title": "写 .cjo/.chir 失败仍返回 0", "match": "^silent-failure\\|fail:(write|open_w):work/proj/\\w+\\.(cjo|chir)\\|"},
+ {"id": "K03", "suite": "fault", "issue": "#2399（已关闭，仍复现）", "title": "CacheCopy 失败仍返回 0", "match": "^silent-failure\\|fail:\\w+:(work/proj/out\\.o|work/proj/\\.cached/HASH\\.o|tmp/cangjie-tmp/[^|]*\\.o)\\|"},
+ {"id": "K04", "suite": "fault", "issue": "未提", "title": "SIGTERM/SIGHUP/SIGINT 后残留临时目录", "match": "^temp-leftover\\|SIG"},
+ {"id": "K05", "suite": "root", "issue": "未提", "title": "-o /name 报 Output path does not exist", "match": "^root-dir\\|output"},
+ {"id": "K06", "suite": "root", "issue": "未提", "title": "--import-path / 找不到包", "match": "^root-dir\\|import"},
+ {"id": "K07", "suite": "cli", "issue": "未提", "title": "ThinLTO 下路径含反引号时缓存目录写错位置", "match": "^tree-mismatch\\|project-dir-thinlto\\|.*`"},
+ {"id": "K08", "suite": "unit", "issue": "未提", "title": "GetRelativePath 在目标名是目录名前缀时结果错误", "match": "^unit\\|relative-path-resolves"},
+ {"id": "K09", "suite": "cli", "issue": "未提（LLVM 临时文件机制）", "title": "路径含 % 时链接或 objcopy 失败", "match": "^rc-mismatch\\|.*%"},
+ {"id": "K10", "suite": "fault", "issue": "未提", "title": "写增量缓存 _cache.bc 失败时 cjc 崩溃",
+  "repro": {"suite": "fault", "scenario": "incremental", "op": "write", "key": "work/proj/.cached/16089083aace3978_cache.bc", "k": "1", "act": "E28"},
+  "match": "^crash\\|fail:(open_w|write):work/proj/\\.cached/HASH_cache\\.bc"},
+ {"id": "K11", "suite": "fault", "issue": "未提", "title": "写 .cached/*.cjo 失败时退出码 1 但没有任何提示", "match": "^silent-error\\|fail:open_w:work/proj/\\.cached/HASH\\.cjo"},
+ {"id": "K12", "suite": "fault", "issue": "未提", "title": "写 .__symbols 失败被忽略，产物内容改变但返回 0", "match": "^silent-failure\\|fail:\\w+:tmp/cangjie-tmp/\\w+\\.__symbols"},
+ {"id": "K13", "suite": "fault", "issue": "未提", "title": "写 bitcode 失败退出时残留临时目录", "match": "^temp-leftover\\|fail"},
+ {"id": "K14", "suite": "fault", "issue": "未提", "title": "增量缓存其他文件写失败被忽略", "match": "^silent-failure\\|fail:\\w+:work/proj/\\.cached"}
+]

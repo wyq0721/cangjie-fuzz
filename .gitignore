@@ -1,0 +1,5 @@
+build/
+results/
+corpus/
+__pycache__/
+*.tar.gz
