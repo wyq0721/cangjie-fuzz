@@ -3,12 +3,15 @@
 import argparse, concurrent.futures as cf, hashlib, json, os, random, re, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
+import gen
+
 HERE = Path(__file__).resolve().parent
 BUILD = HERE / "build"
 TIMEOUT = 60
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 HASHED = re.compile(r"(?<![0-9a-zA-Z])[0-9a-f]{13,16}(?![0-9a-zA-Z])")
-NOT_OUTPUT = re.compile(r"llvmcache|\.cached/.*\.log$")  # names or contents vary, and nothing depends on them
+# Names or contents vary, or they are only debug dumps and measurements; nothing depends on them.
+NOT_OUTPUT = re.compile(r"llvmcache|\.cached/.*\.log$|_(AST|CHIR|IR)(/|$)|\.(time|mem|info)\.prof$")
 
 # ---------------------------------------------------------------- scenarios
 MAIN = 'main(): Int64 { println("hi"); return 0 }\n'
@@ -51,22 +54,26 @@ class Run:
         deep.mkdir(parents=True)
         (deep.parent / "k1").write_text("KEEP")
         (deep / "k2").write_text("KEEP")
-        for n, c in files.items():
-            (self.work / n).write_text(c)
         if setup:
             setup(self)
-        before = snapshot(self.root / "outside")
-        env = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "LD_PRELOAD") and not k.startswith("FI_")}
+        self.outside = snapshot(self.root / "outside")
+        self.env = {k: v for k, v in os.environ.items() if k not in ("TMPDIR", "LD_PRELOAD") and not k.startswith("FI_")}
         rt = next((sdk / "runtime" / "lib").glob("linux_*_cjnative"))
-        env.update(CANGJIE_HOME=str(sdk), PATH=f"{sdk}/bin:{sdk}/tools/bin:{env['PATH']}",
-                   LD_LIBRARY_PATH=f"{rt}:{sdk}/tools/lib", TMPDIR=str(self.root / "tmp"), FI_ROOT=str(self.root))
-        for k, v in (extra_env or {}).items():
-            env[k] = v.replace("{root}", str(self.root))
+        self.env.update(CANGJIE_HOME=str(sdk), PATH=f"{sdk}/bin:{sdk}/tools/bin:{self.env['PATH']}",
+                        LD_LIBRARY_PATH=f"{rt}:{sdk}/tools/lib", TMPDIR=str(self.root / "tmp"), FI_ROOT=str(self.root))
+        self.cjc = str(sdk / "bin" / "cjc")
+        self.compile(files, args, extra_env, cwd)
+
+    def compile(self, files, args, extra_env=None, cwd=None):
+        """Can be called again to build in the same tree, for example after an edit."""
+        for n, c in files.items():
+            (self.work / n).parent.mkdir(exist_ok=True)
+            (self.work / n).write_text(c)
+        env = {**self.env, **{k: v.replace("{root}", str(self.root)) for k, v in (extra_env or {}).items()}}
         args = [a.replace("{root}", str(self.root)) for a in args]
         t0 = time.time()
         p = subprocess.Popen(["cjc", *args], cwd=cwd or self.work, env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-                             executable=str(sdk / "bin" / "cjc"))
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, executable=self.cjc)
         self.hang = False
         try:
             out = p.communicate(timeout=TIMEOUT)[0]
@@ -86,7 +93,7 @@ class Run:
             time.sleep(0.02)
         self.files = snapshot(self.root / "work")
         self.left = sorted(os.listdir(self.root / "tmp"))
-        self.canary_ok = snapshot(self.root / "outside") == before
+        self.canary_ok = snapshot(self.root / "outside") == self.outside
         self.sources_ok = all((self.work / n).is_file() and (self.work / n).read_text() == c for n, c in files.items())
 
     def close(self):
@@ -128,21 +135,25 @@ SIGNALS = ["S2", "S15", "S1"]
 SIGNAL_OPS = {"mkdir", "open_w", "spawn"}
 
 
-def baseline(sdk, scen):
+def clean_pair(sdk, files, args, proj="proj", setup=None):
     """Two clean runs in different directories; only files identical in both are compared strictly."""
-    files, args = SCENARIOS[scen]
-    runs, log = [], None
+    runs, log = [], ""
     for _ in range(2):
-        r = Run(sdk, files, args, {"LD_PRELOAD": str(BUILD / "fi.so"), "FI_LOG": "{root}/log"})
-        log = (r.root / "log").read_text()
+        r = Run(sdk, files, args, {"LD_PRELOAD": str(BUILD / "fi.so"), "FI_LOG": "{root}/log"}, setup, proj)
+        if (r.root / "log").exists():
+            log = (r.root / "log").read_text()
         runs.append(r)
         r.close()
     a, b = runs
+    return a, b, {"rc": a.rc, "strict": {k: v for k, v in a.files.items() if b.files.get(k) == v}, "all": a.files,
+                  "calls": sorted({tuple(line.split("\t")) for line in log.splitlines()}), "left": a.left}
+
+
+def baseline(sdk, scen):
+    a, b, base = clean_pair(sdk, *SCENARIOS[scen])
     if a.rc != b.rc or (a.rc != 0) != (scen == "error"):
         raise SystemExit(f"baseline of scenario '{scen}' is broken: rc={a.rc}/{b.rc}\n{a.out}")
-    strict = {k: v for k, v in a.files.items() if b.files.get(k) == v}
-    calls = sorted({tuple(line.split("\t")) for line in log.splitlines()})
-    return {"rc": a.rc, "strict": strict, "all": a.files, "calls": calls, "left": a.left}
+    return base
 
 
 def fault_cases(base, scen):
@@ -158,21 +169,16 @@ def fault_cases(base, scen):
                 yield {"suite": "fault", "scenario": scen, "op": op, "key": key, "k": k, "act": act}
 
 
-MISSED = []  # faults that never happened; these prove nothing
+SIGNAME = {"S1": "SIGHUP", "S2": "SIGINT", "S15": "SIGTERM"}
 
 
-def run_fault(sdk, case, bases):
-    scen, act = case["scenario"], case["act"]
-    base = bases.get(scen) or bases.setdefault(scen, baseline(sdk, scen))
-    files, args = SCENARIOS[scen]
-    r = Run(sdk, files, args, {"LD_PRELOAD": str(BUILD / "fi.so"), "FI_OP": case["op"], "FI_KEY": case["key"],
-                               "FI_K": case["k"], "FI_ACT": act, "FI_HIT": "{root}/hit"})
-    if not (r.root / "hit").exists():
-        MISSED.append(case)
-    killed = act[0] == "S"
-    kind = {"E": "fail", "S": "signal", "W": "swap"}[act[0]]
-    tag = f"{kind}:{case['op']}:{norm(case['key'])}"
-    res = basic_checks(r, tag, case, killed)
+def inject(faults):
+    return {"LD_PRELOAD": str(BUILD / "fi.so"), "FI_FAULTS": "\n".join("\t".join(f) for f in faults), "FI_HIT": "{root}/hit"}
+
+
+def silent_failures(r, base, tag, repro):
+    """cjc returned 0 although an output is missing, empty or not what a clean build produces."""
+    res = []
     if r.rc == 0 and base["rc"] == 0:
         for k, v in base["all"].items():
             if NOT_OUTPUT.search(k):
@@ -180,9 +186,27 @@ def run_fault(sdk, case, bases):
             now = r.files.get(k)
             if now is None or (v[0] == "file" and v[1] and not now[1]) or (k in base["strict"] and now != v):
                 state = "missing" if now is None else "empty" if v[0] == "file" and not now[1] else "different"
-                res.append(finding(f"silent-failure|{tag}|{norm(k)}", f"rc=0 but output {k} is {state}", case))
+                res.append(finding(f"silent-failure|{tag}|proj/{norm(k.partition('/')[2])}", f"rc=0 but output {k} is {state}", repro))
+    return res
+
+
+MISSED = []  # faults that never happened; these prove nothing
+
+
+def run_fault(sdk, case, bases):
+    scen, act = case["scenario"], case["act"]
+    base = bases.get(scen) or bases.setdefault(scen, baseline(sdk, scen))
+    files, args = SCENARIOS[scen]
+    r = Run(sdk, files, args, inject([[case["op"], case["key"], case["k"], act]]))
+    if not (r.root / "hit").exists():
+        MISSED.append(case)
+    killed = act[0] == "S"
+    kind = {"E": "fail", "S": "signal", "W": "swap"}[act[0]]
+    tag = f"{kind}:{case['op']}:{norm(case['key'])}"
+    res = basic_checks(r, tag, case, killed)
+    res += silent_failures(r, base, tag, case)
     if r.left and not base["left"] and kind != "swap" and not r.hang:
-        name = {"S1": "SIGHUP", "S2": "SIGINT", "S15": "SIGTERM"}.get(act, "fail")
+        name = SIGNAME.get(act, "fail")
         res.append(finding(f"temp-leftover|{name}", f"{tag}: {r.left}", case))
     r.close()
     return res
@@ -259,6 +283,244 @@ def run_cli(sdk, case, plains):
     return res
 
 
+# ---------------------------------------------------------------- suite: rand
+STATS = {"configs": 0, "rejected": {}, "faults": 0, "unhit": 0}
+PLACES = [p for p in PIECES if p not in ("`", "%s", "a" * 150) and "/" not in p]  # these two are known to break and covered by cli
+TOOL_ERROR = re.compile(r"command failed|undefined (symbol|reference)|ld\.lld: error|LLVM ERROR|IO failure")
+
+
+def rand_args(case):
+    """Command line and source files (after moving them into src/ for -p)."""
+    flat = [x for o in case["opts"] for x in o if x != "-p"]
+    pkg = ["-p"] in case["opts"]
+    outdir = "out" if ["--output-dir", "out"] in case["opts"] else ""
+
+    def build(parts):
+        src, want = gen.program(case["kind"], parts, case["files"])
+        src = {("src/" + n if pkg else n): c for n, c in src.items()}
+        args = ["--experimental", *(["-p", "src"] if pkg else src), *flat]
+        args += ["-o", "app"] if case["kind"] == "exe" else [f"--output-type={case['kind']}"]
+        return src, args, want
+    return build, outdir
+
+
+def rand_dirs(r):
+    for d in ("temps", "out"):
+        (r.work / d).mkdir()
+
+
+def product_check(r, case, outdir, want):
+    """Run the program (or link the library into one and run that). Returns {kind: detail}."""
+    d = r.work / outdir
+    if case["kind"] == "exe":
+        exe = d / "app"
+        if not exe.exists():
+            return {"no-output": "rc=0 but the program does not exist"}
+    else:
+        if {o[0] for o in case["opts"]} & {"--lto=full", "--lto=thin", "--coverage", "--pgo-instr-gen"}:
+            return {}  # the user of such a library needs matching options
+        if not (d / "demo.cjo").exists():
+            return {"no-output": "rc=0 but demo.cjo does not exist"}
+        use = r.root / "use"
+        use.mkdir(exist_ok=True)
+        (use / "u.cj").write_text("import demo.*\nmain(): Int64 { run(); return 0 }\n")
+        exe = use / "u"
+        p = subprocess.run([r.cjc, "u.cj", "--import-path", str(d), "-L", str(d), "-ldemo", "-o", "u"], cwd=use, env=r.env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=TIMEOUT)
+        if p.returncode:
+            return {"unusable-library": f"linking a program against it fails: rc={p.returncode}\n" + ANSI.sub("", p.stdout + p.stderr)}
+    rundir = r.root / "run"
+    rundir.mkdir(exist_ok=True)
+    env = {**r.env, "LD_LIBRARY_PATH": f"{r.env['LD_LIBRARY_PATH']}:{d}"}
+    try:
+        p = subprocess.run([str(exe)], cwd=rundir, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return {"bad-program": f"cannot run the program: {type(e).__name__}"}
+    got = p.stdout.decode("utf-8", "replace").splitlines()
+    if p.returncode or got != want:
+        diff = next((f"line {i + 1}: expected {w!r}, got {g!r}" for i, (w, g) in enumerate(zip(want, got)) if w != g), f"{len(got)} of {len(want)} lines")
+        return {"bad-program": f"program rc={p.returncode}; {diff}\n{p.stderr.decode('utf-8', 'replace')[:300]}"}
+    return {}
+
+
+def build_check(r, case, outdir, want):
+    v = {f["sig"].rstrip("|"): f["detail"] for f in basic_checks(r, "", None)}
+    if r.left:
+        v["temp-leftover"] = str(r.left)
+    if not v and r.rc:
+        v["tool-error" if TOOL_ERROR.search(r.out) else "rejected"] = f"rc={r.rc}\n{r.out}"
+    elif r.rc == 0:
+        v.update(product_check(r, case, outdir, want))
+    return v
+
+
+def rand_clean(sdk, case):
+    """No faults: every accepted combination has to produce a correct program, also after an edit and rebuild."""
+    build, outdir = rand_args(case)
+    src, args, want = build(case["parts"])
+    r = Run(sdk, src, args, setup=rand_dirs, proj=case["place"] or "proj")
+    v = build_check(r, case, outdir, want)
+    if not v and case["edit"]:
+        src, args, want = build(gen.edited(case["parts"], case["edit"]))
+        r.compile(src, args)
+        v = {"rebuild-" + k: d for k, d in build_check(r, case, outdir, want).items()}
+    r.close()
+    return v
+
+
+def describe(case):
+    build, _ = rand_args(case)
+    text = "cjc " + " ".join(build(case["parts"])[1]) + "   # " + ", ".join(p[1] for p in case["parts"])
+    return text + (f"; directory {case['place']!r}" if case["place"] else "") + (f"; then {case['edit']} and rebuild" if case["edit"] else "") \
+        + "".join(f"; fault {f}" for f in case["faults"])
+
+
+def combo_sig(kind, case):
+    where = "|directory" if case["place"] else ""
+    return f"combo|{kind}|{case['kind']}|{' '.join(sorted(' '.join(o) for o in case['opts'])) or '(no options)'}{where}"
+
+
+def rand_fault(sdk, case, base=None):
+    """With faults: cjc may fail, but it must say so, clean up, and leave a tree in which the next build works."""
+    build, outdir = rand_args(case)
+    src, args, want = build(case["parts"])
+    proj = case["place"] or "proj"
+    base = base or clean_pair(sdk, src, args, proj, rand_dirs)[2]
+    faults, killed = case["faults"], any(f[3][0] == "S" for f in case["faults"])
+    r = Run(sdk, src, args, inject(faults), rand_dirs, proj)
+    STATS["faults"] += 1
+    if not (r.root / "hit").exists():
+        STATS["unhit"] += 1
+        r.close()
+        return []
+    word = {"E": "fail", "S": "signal", "W": "swap", "P": "partial"}
+    tag = "+".join(f"{word[a[0]]}:{op}:{norm(key.replace(proj, 'proj', 1))}" for op, key, _, a in faults)
+    res = basic_checks(r, tag, case, killed) + silent_failures(r, base, tag, case)
+    if r.rc == 0 and not res:
+        res += [finding(f"silent-failure|{tag}|{k}", d, case) for k, d in product_check(r, case, outdir, want).items()]
+    if r.left and not base["left"] and not r.hang and not any(f[3][0] == "W" for f in faults):
+        res.append(finding(f"temp-leftover|{next((SIGNAME[f[3]] for f in faults if f[3] in SIGNAME), 'fail')}", f"{tag}: {r.left}", case))
+    if r.canary_ok and r.sources_ok and not r.hang:
+        for x in r.left:  # leftovers are reported above; the next build starts with a clean TMPDIR
+            shutil.rmtree(r.root / "tmp" / x, ignore_errors=True)
+            (r.root / "tmp" / x).unlink(missing_ok=True) if (r.root / "tmp" / x).is_symlink() else None
+        if case["edit"]:
+            src, args, want = build(gen.edited(case["parts"], case["edit"]))
+        rc = r.rc
+        r.compile(src, args)
+        for k, d in build_check(r, case, outdir, want).items():
+            res.append(finding(f"bad-recovery|{tag}|{k}", f"the faulty build ended with rc={rc}; the next build without faults:\n{d}", case))
+    r.close()
+    return res
+
+
+def rand_eval(sdk, case, base=None):
+    if case["faults"]:
+        return {x["sig"]: x["detail"] for x in rand_fault(sdk, case, base)}
+    return {combo_sig(k, case): d for k, d in rand_clean(sdk, case).items() if k != "rejected"}
+
+
+def simpler(case):
+    """Variants with one thing removed, most useful first."""
+    for i in range(len(case["faults"])):
+        if len(case["faults"]) > 1:
+            yield {**case, "faults": case["faults"][:i] + case["faults"][i + 1:]}
+    for k in ("edit", "place"):
+        if case[k]:
+            yield {**case, k: None}
+    for i in range(len(case["opts"])):
+        yield {**case, "opts": case["opts"][:i] + case["opts"][i + 1:]}
+    if case["files"] > 1:
+        yield {**case, "files": 1}
+    if len(case["parts"]) > 1:
+        for i, p in enumerate(case["parts"]):
+            if not (case["edit"] and case["edit"][1] == p[0]):
+                yield {**case, "parts": case["parts"][:i] + case["parts"][i + 1:]}
+    if case["kind"] != "exe" and not case["faults"]:
+        yield {**case, "kind": "exe"}
+
+
+def minimise(sdk, case, sig, end):
+    """Smallest variant that still shows the problem. The signature of a combo names the remaining options."""
+    want = sig.split("|")[1] if sig.startswith("combo|") else sig
+    same = lambda s: s.split("|")[1] == want if s.startswith("combo|") else s == want or \
+        ("+" in want and s.split("|")[0] == want.split("|")[0])
+
+    def attempt(c):
+        for _ in range(4 if want.startswith("crash") else 1):  # crashes on exit depend on thread timing
+            g = {s: d for s, d in rand_eval(sdk, c).items() if same(s)}
+            if g or time.time() > end:
+                return g
+        return {}
+    got = attempt(case)
+    if not got:
+        return None
+    again = True
+    while again and time.time() < end:
+        again = False
+        for t in simpler(case):
+            if time.time() > end:
+                break
+            g = attempt(t)
+            if g:
+                case, got, again = t, g, True
+                break
+    s, d = next(iter(got.items()))
+    return finding(s, describe(case) + "\n" + d, case)
+
+
+def covers(small, case):
+    """case contains everything that is needed to trigger the already known problem small."""
+    return all(o in case["opts"] for o in small["opts"]) and (small["kind"] == "exe" or small["kind"] == case["kind"]) \
+        and bool(case["edit"]) >= bool(small["edit"]) and bool(case["place"]) >= bool(small["place"])
+
+
+def run_rand(sdk, case, state):
+    if "seed" not in case:  # a stored finding
+        return [finding(s, d, case) for s, d in rand_eval(sdk, case).items()]
+    rng = random.Random(case["seed"])
+    known = load_known()
+    small = state.setdefault("small", [(k["repro"], k["id"]) for k in known if k["suite"] == "rand" and "repro" in k and not k["repro"]["faults"]])
+    done = state.setdefault("done", set())
+    for _ in range(20):  # mostly avoid combinations that are known to fail, they hide everything else
+        c = gen.config(rng, PLACES)
+        if not any(covers(x, c) for x, _ in small) or rng.random() < 0.03:
+            break
+    STATS["configs"] += 1
+    limit = min(time.time() + 45, state["end"] + 15)  # one configuration must not use up the whole budget
+    res, clean = [], rand_clean(sdk, c)
+    if "rejected" in clean:
+        why = next((l for l in clean["rejected"].splitlines() if "error" in l), clean["rejected"][:100])
+        STATS["rejected"].setdefault(re.sub(r"'[^']*'", "'..'", why)[:110], describe(c))
+        return []
+    for sig in [combo_sig(k, c) for k in clean]:
+        x = minimise(sdk, c, sig, limit)
+        if x is None:
+            x = {**finding(f"combo|{sig.split('|')[1]}|(not reproducible)", describe(c), c)}
+        else:
+            small.append((x["repro"], None))
+        res.append(x)
+    if clean:
+        return res
+    build, _ = rand_args(c)
+    src, args, _ = build(c["parts"])
+    base = clean_pair(sdk, src, args, c["place"] or "proj", rand_dirs)[2]
+    for _ in range(6):
+        if base["rc"] or not base["calls"] or time.time() > state["end"]:
+            break
+        t = {**c, "faults": [gen.fault(rng, base["calls"]) for _ in range(rng.choice([1, 1, 2]))]}
+        for sig, detail in rand_eval(sdk, t, base).items():
+            if match(known, sig):
+                res.append(finding(sig, detail, t))
+            elif sig not in done and time.time() < limit:
+                done.add(sig)
+                x = minimise(sdk, t, sig, limit)
+                if x:
+                    done.add(x["sig"])
+                res.append(x or finding(sig + "|(not reproducible)", describe(t) + "\n" + detail, t))
+    return res
+
+
 # ---------------------------------------------------------------- suite: root (writes uniquely named files in /)
 def run_root(sdk, case, _):
     name = f"cjfuzz_{os.getpid()}_{case['check']}"
@@ -313,7 +575,7 @@ def run_unit(seconds, jobs):
 
 # ---------------------------------------------------------------- driver
 def execute(sdk, case, cache):
-    return {"fault": run_fault, "cli": run_cli, "root": run_root}[case["suite"]](sdk, case, cache.setdefault(case["suite"], {}))
+    return {"fault": run_fault, "cli": run_cli, "root": run_root, "rand": run_rand}[case["suite"]](sdk, case, cache.setdefault(case["suite"], {}))
 
 
 def pool_run(sdk, cases, seconds, jobs, cache):
@@ -364,10 +626,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("cmd", choices=["run", "replay"])
     ap.add_argument("--sdk", type=Path, default=os.environ.get("CANGJIE_HOME") or BUILD / "sdk" / "cangjie")
-    ap.add_argument("--suite", default="fault,cli,unit", help="comma list of fault,cli,unit,root")
+    ap.add_argument("--suite", default="fault,cli,unit,rand", help="comma list of fault,cli,unit,rand,root")
     ap.add_argument("--time", type=int, default=600, help="total seconds, shared by the suites")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
-    ap.add_argument("--seed", type=int, default=int(time.strftime("%Y%m%d")))
+    ap.add_argument("--seed", type=int, default=int(time.time()), help="cli and rand: same seed, same cases")
     ap.add_argument("--out", type=Path, default=HERE / "results")
     ap.add_argument("file", nargs="?", help="replay: results/<run>.json")
     ap.add_argument("--tries", type=int, default=30, help="attempts before an intermittent finding counts as gone")
@@ -403,7 +665,7 @@ def main():
     ver.close()
     print(version)
     findings, complete = [], {}
-    weight = {"fault": 5, "cli": 3, "unit": 1.5, "root": 0.5}
+    weight = {"fault": 5, "cli": 3, "unit": 1.5, "rand": 8, "root": 0.5}
     for s in suites:
         t0, share = time.time(), a.time * weight[s] / sum(weight[x] for x in suites)
         if s == "unit":
@@ -419,12 +681,20 @@ def main():
                 print(f"fault: {len(cases)} cases planned", flush=True)
             elif s == "cli":
                 cases = cli_cases(a.seed)
+            elif s == "rand":
+                cache["rand"] = {"end": t0 + share}
+                cases = ({"suite": "rand", "seed": a.seed * 100000 + i} for i in range(10 ** 5))
             else:
                 cases = [{"suite": "root", "check": c} for c in ("output", "import")]
             fs, ok, n = pool_run(sdk, cases, share - (time.time() - t0), a.jobs, cache)
             if s == "cli":
                 ok = n >= len(POSITIONS) * len(PIECES)  # the fixed matrix ran; random cases never end
+            if s == "rand":
+                ok = n > 0  # never ends; known issues of this suite are checked through their repro
             for x in fs:  # confirm once more, so timing-dependent results are visible as such
+                if s == "rand" and not match(load_known(), x["sig"]):
+                    x["flaky"] = "(not reproducible)" in x["sig"]  # already confirmed while minimising
+                    continue
                 x["flaky"] = x["sig"] not in {y["sig"] for y in execute(sdk, x["repro"], cache)}
         complete[s] = ok
         findings += fs
@@ -439,12 +709,18 @@ def main():
     for k in known:  # intermittent issues: retry the stored case before suggesting that it was fixed
         if k["id"] in hit or "repro" not in k or not complete.get(k["suite"]):
             continue
-        got, _ = retry(sdk, k["repro"], lambda sig: re.search(k["match"], sig), cache, a.tries, a.jobs * 2)
+        got, n = retry(sdk, k["repro"], lambda sig: re.search(k["match"], sig), cache, a.tries, a.jobs * 2)
         if got:
-            findings.append({**got, "known": k["id"], "flaky": True})
+            findings.append({**got, "known": k["id"], "flaky": n > 1})
             hit.add(k["id"])
-    gone = [k for k in known if k["id"] not in hit and complete.get(k["suite"])]
-    unchecked = [k for k in known if k["id"] not in hit and not complete.get(k["suite"])]
+    if "rand" in suites:
+        md_rand = [f"rand: {STATS['configs']} configurations, {STATS['faults']} fault runs ({STATS['unhit']} not triggered), "
+                   f"{len(STATS['rejected'])} kinds of rejected combinations"]
+        print(md_rand[0], *(f"  {k}\n      {v}" for k, v in STATS["rejected"].items()), sep="\n")
+    # A random run that misses an issue proves nothing; only the stored repro can tell.
+    checked = lambda k: complete.get(k["suite"]) and (k["suite"] != "rand" or "repro" in k)
+    gone = [k for k in known if k["id"] not in hit and checked(k)]
+    unchecked = [k for k in known if k["id"] not in hit and not checked(k)]
     new = [x for x in findings if not x["known"]]
     stamp = time.strftime("%Y%m%d-%H%M%S")
     a.out.mkdir(parents=True, exist_ok=True)
@@ -458,7 +734,7 @@ def main():
            + (" (intermittent)" if any(x["known"] == k["id"] and x.get("flaky") for x in findings) else "") for k in known if k["id"] in hit]
     md += ["", f"## KNOWN, not seen this time ({len(gone)}) - check whether it was fixed"] + [f"- {k['id']} {k['title']} ({k['issue']})" for k in gone]
     if unchecked:
-        md += ["", f"## KNOWN, not checked ({len(unchecked)})"] + [f"- {k['id']} {k['title']}: suite {k['suite']} did not finish" for k in unchecked]
+        md += ["", f"## KNOWN, not checked ({len(unchecked)})"] + [f"- {k['id']} {k['title']}: suite {k['suite']} did not run to the end{' (no repro stored)' if k['suite'] == 'rand' and 'repro' not in k else ''}" for k in unchecked]
     text = "\n".join(md) + "\n"
     (a.out / f"{stamp}.md").write_text(text)
     print("\n" + text + f"\nreport: {a.out / (stamp + '.md')}")

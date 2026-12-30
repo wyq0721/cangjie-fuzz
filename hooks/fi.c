@@ -1,9 +1,10 @@
 // LD_PRELOAD fault injector for cjc. cjc strips LD_PRELOAD for its children, so only cjc itself is affected.
 //   FI_ROOT  only paths below this directory are considered
 //   FI_LOG   record every interposed call as "op<TAB>key<TAB>k"
-//   FI_OP / FI_KEY / FI_K   which call to hit (k-th occurrence of op on key, from 0)
-//   FI_HIT   file created once the selected call was hit
-//   FI_ACT   E<errno> fail the call | S<signo> raise a signal after it | W<dir> after rmdir, plant a symlink to dir
+//   FI_FAULTS  one fault per line, "op<TAB>key<TAB>k<TAB>act": hit the k-th occurrence (from 0) of op on key
+//   FI_HIT   file created once a selected call was hit
+//   act: E<errno> fail the call | S<signo> raise a signal after it | W<dir> after rmdir, plant a symlink to dir
+//        P write only half of the data once (allowed by POSIX, so the caller must continue)
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -70,11 +71,22 @@ static const char* hit(const char* op, const char* path)
         int fd = (int)syscall(SYS_openat, AT_FDCWD, log, O_WRONLY | O_APPEND | O_CREAT, 0644);
         if (fd >= 0) { syscall(SYS_write, fd, line, n); syscall(SYS_close, fd); }
     }
-    const char *wo = getenv("FI_OP"), *wk = getenv("FI_KEY"), *wn = getenv("FI_K"), *act = getenv("FI_ACT");
-    if (!wo || !wk || !wn || !act || strcmp(wo, op) || strcmp(wk, key)) return NULL;
-    int want = atoi(wn);
-    // A full disk stays full: write faults persist on that file from the k-th write on.
-    if (k != want && !(k > want && act[0] == 'E' && !strcmp(op, "write"))) return NULL;
+    static __thread char act[4200];
+    const char* f = getenv("FI_FAULTS");
+    size_t il = strlen(id);
+    for (; f && *f; f = strchr(f, '\n') ? strchr(f, '\n') + 1 : NULL) {
+        if (strncmp(f, id, il) || f[il] != '\t') continue;
+        int want = atoi(f + il + 1);
+        const char* t = strchr(f + il + 1, '\t');
+        if (!t) continue;
+        size_t n = strcspn(t + 1, "\n");
+        // A full disk stays full: write errors persist on that file from the k-th write on.
+        if (n >= sizeof act || (k != want && !(k > want && t[1] == 'E' && !strcmp(op, "write")))) continue;
+        memcpy(act, t + 1, n); act[n] = 0;
+        goto found;
+    }
+    return NULL;
+found:;
     const char* mark = getenv("FI_HIT"); // proof for the runner that the fault really happened
     if (mark) { int fd = (int)syscall(SYS_openat, AT_FDCWD, mark, O_WRONLY | O_CREAT, 0644); if (fd >= 0) syscall(SYS_close, fd); }
     return act;
@@ -92,12 +104,14 @@ static const char* fdpath(int fd, char* b, size_t n)
 ssize_t write(int fd, const void* b, size_t n)
 {
     char p[2048]; const char* a = fd > 2 ? hit("write", fdpath(fd, p, sizeof p)) : NULL;
-    FAIL_IF(a, -1); ssize_t r = REAL(write)(fd, b, n); after(a); return r;
+    FAIL_IF(a, -1); if (a && a[0] == 'P' && n > 1) n /= 2;
+    ssize_t r = REAL(write)(fd, b, n); after(a); return r;
 }
 ssize_t writev(int fd, const struct iovec* v, int c)
 {
     char p[2048]; const char* a = fd > 2 ? hit("write", fdpath(fd, p, sizeof p)) : NULL;
-    FAIL_IF(a, -1); ssize_t r = REAL(writev)(fd, v, c); after(a); return r;
+    FAIL_IF(a, -1); if (a && a[0] == 'P' && c > 1 && v[0].iov_len) c = 1;
+    ssize_t r = REAL(writev)(fd, v, c); after(a); return r;
 }
 #define OPEN_BODY(real) \
     mode_t m = 0; if (fl & (O_CREAT | O_TMPFILE)) { va_list v; va_start(v, fl); m = va_arg(v, mode_t); va_end(v); } \
