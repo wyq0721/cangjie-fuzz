@@ -4,6 +4,7 @@ import argparse, concurrent.futures as cf, hashlib, json, os, random, re, shutil
 from pathlib import Path
 
 import gen
+import cjo
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE / "build"
@@ -574,8 +575,26 @@ def run_unit(seconds, jobs):
 
 
 # ---------------------------------------------------------------- driver
+def run_cjo(sdk, case, state):
+    """Feed mutated .cjo files to cjc. Like rand: a seeded case is generated here; a stored finding is replayed as-is."""
+    target = state.get("target") or state.setdefault("target", cjo.Target(sdk, BUILD, Run))
+    end = state.get("end", time.time() + 30)
+    if "seed" in case:
+        case = cjo.generate(target, case["seed"])
+    kind, key, out = target.execute(case)
+    if not cjo.BAD(kind):
+        return []
+    seen = state.setdefault("seen", set())
+    if (kind, key) in seen:  # the same crash site, reached by another mutation; keep only the first, minimised
+        return []
+    seen.add((kind, key))
+    case = cjo.minimise(target, case, kind, key, min(time.time() + 25, end + 15))
+    kind, key, out = target.execute(case)
+    return [finding(cjo.signature(case, kind), cjo.describe_case(case) + "\n" + out[:400], case)]
+
+
 def execute(sdk, case, cache):
-    return {"fault": run_fault, "cli": run_cli, "root": run_root, "rand": run_rand}[case["suite"]](sdk, case, cache.setdefault(case["suite"], {}))
+    return {"fault": run_fault, "cli": run_cli, "root": run_root, "rand": run_rand, "cjo": run_cjo}[case["suite"]](sdk, case, cache.setdefault(case["suite"], {}))
 
 
 def pool_run(sdk, cases, seconds, jobs, cache):
@@ -626,7 +645,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("cmd", choices=["run", "replay"])
     ap.add_argument("--sdk", type=Path, default=os.environ.get("CANGJIE_HOME") or BUILD / "sdk" / "cangjie")
-    ap.add_argument("--suite", default="fault,cli,unit,rand", help="comma list of fault,cli,unit,rand,root")
+    ap.add_argument("--suite", default="fault,cli,unit,rand", help="comma list of fault,cli,unit,rand,root,cjo")
     ap.add_argument("--time", type=int, default=600, help="total seconds, shared by the suites")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--seed", type=int, default=int(time.time()), help="cli and rand: same seed, same cases")
@@ -665,7 +684,7 @@ def main():
     ver.close()
     print(version)
     findings, complete = [], {}
-    weight = {"fault": 5, "cli": 3, "unit": 1.5, "rand": 8, "root": 0.5}
+    weight = {"fault": 5, "cli": 3, "unit": 1.5, "rand": 8, "root": 0.5, "cjo": 8}
     for s in suites:
         t0, share = time.time(), a.time * weight[s] / sum(weight[x] for x in suites)
         if s == "unit":
@@ -684,15 +703,25 @@ def main():
             elif s == "rand":
                 cache["rand"] = {"end": t0 + share}
                 cases = ({"suite": "rand", "seed": a.seed * 100000 + i} for i in range(10 ** 5))
+            elif s == "cjo":
+                try:
+                    target = cjo.Target(sdk, BUILD, Run)
+                    target.seed(sorted(cjo.cjo_seeds.SEEDS)[0])  # fail fast if schema/SDK mismatch or seeds break
+                except BaseException as e:
+                    print(f"cjo: skipped ({str(e).splitlines()[0][:200]})", flush=True)
+                    complete[s] = False
+                    continue
+                cache["cjo"] = {"end": t0 + share, "target": target}
+                cases = ({"suite": "cjo", "seed": a.seed * 100003 + i} for i in range(10 ** 5))
             else:
                 cases = [{"suite": "root", "check": c} for c in ("output", "import")]
             fs, ok, n = pool_run(sdk, cases, share - (time.time() - t0), a.jobs, cache)
             if s == "cli":
                 ok = n >= len(POSITIONS) * len(PIECES)  # the fixed matrix ran; random cases never end
-            if s == "rand":
-                ok = n > 0  # never ends; known issues of this suite are checked through their repro
+            if s in ("rand", "cjo"):
+                ok = n > 0  # never ends; known issues of these suites are checked through their repro
             for x in fs:  # confirm once more, so timing-dependent results are visible as such
-                if s == "rand" and not match(load_known(), x["sig"]):
+                if s in ("rand", "cjo") and not match(load_known(), x["sig"]):
                     x["flaky"] = "(not reproducible)" in x["sig"]  # already confirmed while minimising
                     continue
                 x["flaky"] = x["sig"] not in {y["sig"] for y in execute(sdk, x["repro"], cache)}
@@ -718,7 +747,7 @@ def main():
                    f"{len(STATS['rejected'])} kinds of rejected combinations"]
         print(md_rand[0], *(f"  {k}\n      {v}" for k, v in STATS["rejected"].items()), sep="\n")
     # A random run that misses an issue proves nothing; only the stored repro can tell.
-    checked = lambda k: complete.get(k["suite"]) and (k["suite"] != "rand" or "repro" in k)
+    checked = lambda k: complete.get(k["suite"]) and (k["suite"] not in ("rand", "cjo") or "repro" in k)
     gone = [k for k in known if k["id"] not in hit and checked(k)]
     unchecked = [k for k in known if k["id"] not in hit and not checked(k)]
     new = [x for x in findings if not x["known"]]
@@ -734,7 +763,7 @@ def main():
            + (" (intermittent)" if any(x["known"] == k["id"] and x.get("flaky") for x in findings) else "") for k in known if k["id"] in hit]
     md += ["", f"## KNOWN, not seen this time ({len(gone)}) - check whether it was fixed"] + [f"- {k['id']} {k['title']} ({k['issue']})" for k in gone]
     if unchecked:
-        md += ["", f"## KNOWN, not checked ({len(unchecked)})"] + [f"- {k['id']} {k['title']}: suite {k['suite']} did not run to the end{' (no repro stored)' if k['suite'] == 'rand' and 'repro' not in k else ''}" for k in unchecked]
+        md += ["", f"## KNOWN, not checked ({len(unchecked)})"] + [f"- {k['id']} {k['title']}: suite {k['suite']} did not run to the end{' (no repro stored)' if k['suite'] in ('rand', 'cjo') and 'repro' not in k else ''}" for k in unchecked]
     text = "\n".join(md) + "\n"
     (a.out / f"{stamp}.md").write_text(text)
     print("\n" + text + f"\nreport: {a.out / (stamp + '.md')}")

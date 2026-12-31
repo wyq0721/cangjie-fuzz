@@ -77,6 +77,13 @@ def src():
         while todo:
             seen |= todo
             todo = set().union(*ex.map(one, sorted(todo))) - seen
+    # The .cjo FlatBuffers schema, needed by the cjo suite. Vendored copy in schema/ is the offline fallback.
+    try:
+        fbs = get(repo + "raw/schema/CjoFormat.fbs?ref=" + sha).read()
+        (BUILD / "schema").mkdir(parents=True, exist_ok=True)
+        (BUILD / "schema" / "CjoFormat.fbs").write_bytes(fbs)
+    except Exception as e:
+        print("src: could not fetch schema/CjoFormat.fbs:", e)
     stamp.write_text(sha)
     print(f"src: {sha[:12]}, {len(seen)} files")
 

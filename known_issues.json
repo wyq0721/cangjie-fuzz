@@ -1,20 +1,335 @@
 [
- {"id": "K01", "suite": "fault", "issue": "wyq0721/cangjie-fuzz#1", "title": "清理临时目录时 rmdir 成功后仍跟随符号链接递归删除", "match": "^outside-modified\\|.*swap:rmdir"},
- {"id": "K02", "suite": "fault", "issue": "wyq0721/cangjie-fuzz#2", "title": "写 .cjo/.chir 失败仍返回 0", "match": "^silent-failure\\|fail:(write|open_w):work/proj/(temps/|out/)?\\w+\\.(cjo|chir)\\|"},
- {"id": "K03", "suite": "fault", "issue": "#2399（已关闭，仍复现）", "title": "CacheCopy 失败仍返回 0", "match": "^silent-failure\\|fail:\\w+:(work/proj/(out|temps/[^|]*)\\.o|work/proj/\\.cached/HASH\\.o|tmp/cangjie-tmp/[^|]*\\.o)\\|"},
- {"id": "K04", "suite": "fault", "issue": "wyq0721/cangjie-fuzz#3", "title": "SIGTERM/SIGHUP/SIGINT 后残留临时目录", "match": "^temp-leftover\\|SIG"},
- {"id": "K05", "suite": "root", "issue": "wyq0721/cangjie-fuzz#4", "title": "-o /name 报 Output path does not exist", "match": "^root-dir\\|output"},
- {"id": "K06", "suite": "root", "issue": "wyq0721/cangjie-fuzz#5", "title": "--import-path / 找不到包", "match": "^root-dir\\|import"},
- {"id": "K07", "suite": "cli", "issue": "wyq0721/cangjie-fuzz#6", "title": "ThinLTO 下路径含反引号时缓存目录写错位置", "match": "^tree-mismatch\\|project-dir-thinlto\\|.*`"},
- {"id": "K08", "suite": "unit", "issue": "wyq0721/cangjie-fuzz#7", "title": "GetRelativePath 在目标名是目录名前缀时结果错误", "match": "^unit\\|relative-path-resolves"},
- {"id": "K09", "suite": "cli", "issue": "wyq0721/cangjie-fuzz#8", "title": "路径含 % 时链接或 objcopy 失败", "match": "^rc-mismatch\\|.*%"},
- {"id": "K10", "suite": "fault", "issue": "wyq0721/cangjie-fuzz#9", "title": "写 bitcode（包括增量缓存 _cache.bc）失败时 cjc 崩溃",
-  "repro": {"suite": "fault", "scenario": "incremental", "op": "write", "key": "work/proj/.cached/16089083aace3978_cache.bc", "k": "1", "act": "E28"},
-  "match": "^crash\\|(fail|partial):(open_w|write):[^|+]*\\.bc"},
- {"id": "K11", "suite": "fault", "issue": "wyq0721/cangjie-fuzz#10", "title": "写 .cached/*.cjo 失败时退出码 1 但没有任何提示", "match": "^silent-error\\|fail:open_w:work/proj/\\.cached/HASH\\.cjo"},
- {"id": "K12", "suite": "fault", "issue": "wyq0721/cangjie-fuzz#11", "title": "写 .__symbols 失败被忽略，产物内容改变但返回 0", "match": "^silent-failure\\|fail:\\w+:tmp/cangjie-tmp/\\w+\\.__symbols"},
- {"id": "K13", "suite": "fault", "issue": "wyq0721/cangjie-fuzz#12", "title": "写 bitcode 失败退出时残留临时目录", "match": "^temp-leftover\\|fail"},
- {"id": "K14", "suite": "fault", "issue": "wyq0721/cangjie-fuzz#13", "title": "增量缓存其他文件写失败被忽略", "match": "^silent-failure\\|fail:\\w+:work/proj/\\.cached"},
- {"id": "K15", "suite": "rand", "issue": "wyq0721/cangjie-fuzz#14", "title": "增量缓存的 .o 没写完整（磁盘满、被终止）后，后续编译一直失败或产出不可用的库", "repro": {"suite": "rand", "kind": "exe", "parts": [[1, "loop", 5, 7]], "files": 1, "opts": [["--incremental-compile"]], "place": null, "edit": null, "faults": [["write", "work/proj/.cached/e996d1df7b53466c.o", "0", "E28"]]}, "match": "^bad-recovery\\|.*(\\.cached/HASH\\.o|(temps|cangjie-tmp)/[^|+]*\\.o)"},
- {"id": "K16", "suite": "rand", "issue": "wyq0721/cangjie-fuzz#15", "title": "--dump-ir / --dump-all 的 .ll 文件打不开时 cjc 崩溃", "repro": {"suite": "rand", "kind": "exe", "parts": [[1, "loop", 5, 7]], "files": 1, "opts": [["--dump-ir"]], "place": null, "edit": null, "faults": [["open_w", "work/proj/app_IR/0_TranslateCHIRNode/0-default.ll", "0", "E28"]]}, "match": "^crash\\|fail:open_w:work/proj/\\w+_IR/"}
+ {
+  "id": "K01",
+  "suite": "fault",
+  "issue": "wyq0721/cangjie-fuzz#1",
+  "title": "清理临时目录时 rmdir 成功后仍跟随符号链接递归删除",
+  "match": "^outside-modified\\|.*swap:rmdir"
+ },
+ {
+  "id": "K02",
+  "suite": "fault",
+  "issue": "wyq0721/cangjie-fuzz#2",
+  "title": "写 .cjo/.chir 失败仍返回 0",
+  "match": "^silent-failure\\|fail:(write|open_w):work/proj/(temps/|out/)?\\w+\\.(cjo|chir)\\|"
+ },
+ {
+  "id": "K03",
+  "suite": "fault",
+  "issue": "#2399（已关闭，仍复现）",
+  "title": "CacheCopy 失败仍返回 0",
+  "match": "^silent-failure\\|fail:\\w+:(work/proj/(out|temps/[^|]*)\\.o|work/proj/\\.cached/HASH\\.o|tmp/cangjie-tmp/[^|]*\\.o)\\|"
+ },
+ {
+  "id": "K04",
+  "suite": "fault",
+  "issue": "wyq0721/cangjie-fuzz#3",
+  "title": "SIGTERM/SIGHUP/SIGINT 后残留临时目录",
+  "match": "^temp-leftover\\|SIG"
+ },
+ {
+  "id": "K05",
+  "suite": "root",
+  "issue": "wyq0721/cangjie-fuzz#4",
+  "title": "-o /name 报 Output path does not exist",
+  "match": "^root-dir\\|output"
+ },
+ {
+  "id": "K06",
+  "suite": "root",
+  "issue": "wyq0721/cangjie-fuzz#5",
+  "title": "--import-path / 找不到包",
+  "match": "^root-dir\\|import"
+ },
+ {
+  "id": "K07",
+  "suite": "cli",
+  "issue": "wyq0721/cangjie-fuzz#6",
+  "title": "ThinLTO 下路径含反引号时缓存目录写错位置",
+  "match": "^tree-mismatch\\|project-dir-thinlto\\|.*`"
+ },
+ {
+  "id": "K08",
+  "suite": "unit",
+  "issue": "wyq0721/cangjie-fuzz#7",
+  "title": "GetRelativePath 在目标名是目录名前缀时结果错误",
+  "match": "^unit\\|relative-path-resolves"
+ },
+ {
+  "id": "K09",
+  "suite": "cli",
+  "issue": "wyq0721/cangjie-fuzz#8",
+  "title": "路径含 % 时链接或 objcopy 失败",
+  "match": "^rc-mismatch\\|.*%"
+ },
+ {
+  "id": "K10",
+  "suite": "fault",
+  "issue": "wyq0721/cangjie-fuzz#9",
+  "title": "写 bitcode（包括增量缓存 _cache.bc）失败时 cjc 崩溃",
+  "repro": {
+   "suite": "fault",
+   "scenario": "incremental",
+   "op": "write",
+   "key": "work/proj/.cached/16089083aace3978_cache.bc",
+   "k": "1",
+   "act": "E28"
+  },
+  "match": "^crash\\|(fail|partial):(open_w|write):[^|+]*\\.bc"
+ },
+ {
+  "id": "K11",
+  "suite": "fault",
+  "issue": "wyq0721/cangjie-fuzz#10",
+  "title": "写 .cached/*.cjo 失败时退出码 1 但没有任何提示",
+  "match": "^silent-error\\|fail:open_w:work/proj/\\.cached/HASH\\.cjo"
+ },
+ {
+  "id": "K12",
+  "suite": "fault",
+  "issue": "wyq0721/cangjie-fuzz#11",
+  "title": "写 .__symbols 失败被忽略，产物内容改变但返回 0",
+  "match": "^silent-failure\\|fail:\\w+:tmp/cangjie-tmp/\\w+\\.__symbols"
+ },
+ {
+  "id": "K13",
+  "suite": "fault",
+  "issue": "wyq0721/cangjie-fuzz#12",
+  "title": "写 bitcode 失败退出时残留临时目录",
+  "match": "^temp-leftover\\|fail"
+ },
+ {
+  "id": "K14",
+  "suite": "fault",
+  "issue": "wyq0721/cangjie-fuzz#13",
+  "title": "增量缓存其他文件写失败被忽略",
+  "match": "^silent-failure\\|fail:\\w+:work/proj/\\.cached"
+ },
+ {
+  "id": "K15",
+  "suite": "rand",
+  "issue": "wyq0721/cangjie-fuzz#14",
+  "title": "增量缓存的 .o 没写完整（磁盘满、被终止）后，后续编译一直失败或产出不可用的库",
+  "repro": {
+   "suite": "rand",
+   "kind": "exe",
+   "parts": [
+    [
+     1,
+     "loop",
+     5,
+     7
+    ]
+   ],
+   "files": 1,
+   "opts": [
+    [
+     "--incremental-compile"
+    ]
+   ],
+   "place": null,
+   "edit": null,
+   "faults": [
+    [
+     "write",
+     "work/proj/.cached/e996d1df7b53466c.o",
+     "0",
+     "E28"
+    ]
+   ]
+  },
+  "match": "^bad-recovery\\|.*(\\.cached/HASH\\.o|(temps|cangjie-tmp)/[^|+]*\\.o)"
+ },
+ {
+  "id": "K16",
+  "suite": "rand",
+  "issue": "wyq0721/cangjie-fuzz#15",
+  "title": "--dump-ir / --dump-all 的 .ll 文件打不开时 cjc 崩溃",
+  "repro": {
+   "suite": "rand",
+   "kind": "exe",
+   "parts": [
+    [
+     1,
+     "loop",
+     5,
+     7
+    ]
+   ],
+   "files": 1,
+   "opts": [
+    [
+     "--dump-ir"
+    ]
+   ],
+   "place": null,
+   "edit": null,
+   "faults": [
+    [
+     "open_w",
+     "work/proj/app_IR/0_TranslateCHIRNode/0-default.ll",
+     "0",
+     "E28"
+    ]
+   ]
+  },
+  "match": "^crash\\|fail:open_w:work/proj/\\w+_IR/"
+ },
+ {
+  "id": "K17",
+  "suite": "cjo",
+  "title": "篡改 .cjo：删除可选字段或把引用/索引/枚举值改成越界值，导入时空指针解引用或越界读导致 SIGSEGV",
+  "issue": "Cangjie/cangjie_compiler#2012（并 #2002/#2004/#2006/#2016/#1772）",
+  "match": "^cjo\\|segv\\|",
+  "repro": {
+   "suite": "cjo",
+   "seed_lib": "struct",
+   "mode": "chir",
+   "ops": [
+    [
+     "drop",
+     [
+      "allExprs",
+      19,
+      "info",
+      "v",
+      "op"
+     ],
+     "BinaryInfo.op",
+     "",
+     null,
+     ""
+    ]
+   ]
+  }
+ },
+ {
+  "id": "K18",
+  "suite": "cjo",
+  "title": "篡改 .cjo：引用/索引越界触发 std::out_of_range，terminate 调用 abort（SIGABRT/exit 134，等同上游所述 exit 150 terminate）",
+  "issue": "Cangjie/cangjie_compiler#2012",
+  "match": "^cjo\\|abort\\|",
+  "repro": {
+   "suite": "cjo",
+   "seed_lib": "generic",
+   "mode": "chir",
+   "ops": [
+    [
+     "set",
+     [
+      "allTypes",
+      11,
+      "info",
+      "v",
+      "declPtr",
+      "pkgId"
+     ],
+     "FullId.pkgId",
+     "",
+     -130,
+     ""
+    ]
+   ]
+  }
+ },
+ {
+  "id": "K19",
+  "suite": "cjo",
+  "title": "篡改 .cjo：声明/类型引用成环，反序列化缺少判环导致无限递归、栈溢出（上游所述 exit 127）",
+  "issue": "Cangjie/cangjie_compiler#2012",
+  "match": "^cjo\\|stack overflow\\|",
+  "repro": {
+   "suite": "cjo",
+   "seed_lib": "extend",
+   "mode": "chir",
+   "ops": [
+    [
+     "set",
+     [
+      "allTypes",
+      14
+     ],
+     "Package.allTypes[]",
+     "",
+     {
+      "kind": 28,
+      "typeArgs": [
+       14
+      ],
+      "info": {
+       "type": 2,
+       "v": {
+        "declPtr": {
+         "pkgId": -2,
+         "index": 19
+        }
+       }
+      }
+     },
+     "copy of Package.allTypes[]"
+    ]
+   ]
+  }
+ },
+ {
+  "id": "K20",
+  "suite": "cjo",
+  "title": "篡改 .cjo：非法字段触发 Internal Compiler Error（exportID 冲突 / 泛型实例化失败 / 空指针），进程非正常退出",
+  "issue": "Cangjie/cangjie_compiler#2012",
+  "match": "^cjo\\|internal error\\|",
+  "repro": {
+   "suite": "cjo",
+   "seed_lib": "anno",
+   "mode": "chir",
+   "ops": [
+    [
+     "set",
+     [
+      "allDecls",
+      22,
+      "begin"
+     ],
+     "Decl(FuncDecl).begin",
+     "rawSum",
+     {
+      "file": 0,
+      "pkgId": 0,
+      "line": 0,
+      "column": 0,
+      "ignore": false
+     },
+     "copy of Expr(Block).begin"
+    ]
+   ]
+  }
+ },
+ {
+  "id": "K21",
+  "suite": "cjo",
+  "title": "篡改 .cjo：引用成环使编译进入非终止循环，60s 内不退出（疑与 K19 同源：反序列化缺少判环）",
+  "issue": "Cangjie/cangjie_compiler#2012",
+  "match": "^cjo\\|hang\\|",
+  "repro": {
+   "suite": "cjo",
+   "seed_lib": "generic",
+   "mode": "chir",
+   "ops": [
+    [
+     "set",
+     [
+      "allDecls",
+      0,
+      "genericDecl"
+     ],
+     "Decl(InterfaceDecl).genericDecl",
+     "Cmp",
+     {
+      "pkgId": -2,
+      "index": 1
+     },
+     "copy of CompositeTyInfo.declPtr"
+    ]
+   ]
+  }
+ }
 ]
